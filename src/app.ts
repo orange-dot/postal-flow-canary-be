@@ -6,7 +6,41 @@ import {
   type HealthResponse,
   normalizeScenario
 } from "./domain/index.js";
-import { emitRunLogs, emitStructuredLog, sendBetterStackLog } from "./observability.js";
+import {
+  emitRunLogs,
+  emitStructuredLog,
+  sendBetterStackLog,
+  type StructuredLog
+} from "./observability.js";
+
+type LogDelivery = Awaited<ReturnType<typeof sendBetterStackLog>>;
+
+interface SemanticHealthResult {
+  service: "postal-flow-canary-api";
+  status: "ok" | "down";
+  timestamp: string;
+  correlationId: string;
+  manifestId: string;
+  apiStatus: number;
+  parcelCount: number;
+  eventCount: number;
+  durationMs: number;
+  demoFailure: boolean;
+  message: string;
+}
+
+interface HeartbeatPingResult {
+  configured: boolean;
+  sent: boolean;
+  target: "ok" | "fail";
+  status?: number;
+  error?: string;
+}
+
+interface MonitoringAuthResult {
+  configured: boolean;
+  authorized: boolean;
+}
 
 const app = new Hono();
 
@@ -14,16 +48,16 @@ app.use(
   "*",
   cors({
     origin: process.env.ALLOWED_WEB_ORIGIN ?? "*",
-    allowHeaders: ["Content-Type", "Authorization"],
+    allowHeaders: ["Content-Type", "Authorization", "x-monitoring-secret"],
     allowMethods: ["GET", "POST", "OPTIONS"]
   })
 );
 
-app.onError((error, c) => {
+app.onError(async (error, c) => {
   const timestamp = new Date().toISOString();
   const correlationId = makeCorrelationId("backend-error");
 
-  emitStructuredLog({
+  await recordStructuredLog({
     timestamp,
     service: "postal-flow-canary-api",
     event: "backend_exception",
@@ -55,8 +89,20 @@ app.get("/", (c) =>
   c.json({
     service: "postal-flow-canary-api",
     routes: {
-      health: ["/health", "/health/degraded", "/health/flaky", "/health/down"],
+      health: [
+        "/health",
+        "/health/ready",
+        "/health/semantic",
+        "/health/degraded",
+        "/health/flaky",
+        "/health/down"
+      ],
       runs: "/api/runs?scenario=happy-path",
+      monitoring: [
+        "/api/monitoring/app-heartbeat",
+        "/api/monitoring/heartbeat",
+        "/api/monitoring/heartbeat/dry-run"
+      ],
       diagnostics: [
         "/api/diagnostics/backend-error",
         "/api/diagnostics/slow-response",
@@ -71,6 +117,19 @@ app.get("/", (c) =>
 );
 
 app.get("/health", (c) => c.json(health("ok", false)));
+
+app.get("/health/ready", (c) => c.json(health("ok", false)));
+
+app.get("/health/semantic", async (c) => {
+  const { payload, logDelivery } = await runSemanticHealthCheck("health_semantic_check");
+
+  return c.json({
+    ...payload,
+    logConfigured: logDelivery.configured,
+    logSent: logDelivery.sent,
+    logError: logDelivery.error
+  });
+});
 
 app.get("/health/degraded", (c) =>
   c.json({
@@ -152,6 +211,192 @@ app.post("/api/diagnostics/backend-error", () => {
   throw new Error("[demo failure] explicit backend exception trigger");
 });
 
+app.post("/api/monitoring/heartbeat", async (c) => {
+  const auth = authorizeMonitoringTrigger(
+    c.req.header("authorization"),
+    c.req.header("x-monitoring-secret"),
+    c.req.query("secret")
+  );
+
+  if (!auth.authorized) {
+    const timestamp = new Date().toISOString();
+    const correlationId = makeCorrelationId("monitoring-unauthorized");
+    await recordStructuredLog({
+      timestamp,
+      service: "postal-flow-canary-api",
+      event: "monitoring_heartbeat_unauthorized",
+      severity: "warning",
+      correlationId,
+      demoFailure: true,
+      message: "[demo warning] monitoring heartbeat rejected by secret check"
+    });
+
+    return c.json(
+      {
+        diagnostic: "monitoring-heartbeat",
+        configured: auth.configured,
+        authorized: false,
+        correlationId,
+        message: "[demo warning] monitoring heartbeat rejected by secret check"
+      },
+      401
+    );
+  }
+
+  const { payload, logDelivery } = await runSemanticHealthCheck("monitoring_semantic_check");
+
+  if (!auth.configured) {
+    const noopLog = await recordStructuredLog({
+      timestamp: new Date().toISOString(),
+      service: "postal-flow-canary-api",
+      event: "monitoring_heartbeat_noop",
+      severity: "warning",
+      correlationId: payload.correlationId,
+      durationMs: payload.durationMs,
+      demoFailure: false,
+      message: "monitoring trigger secret is not configured; heartbeat ping skipped",
+      fields: {
+        apiStatus: payload.apiStatus,
+        heartbeatConfigured: Boolean(process.env.BETTER_STACK_HEARTBEAT_URL)
+      }
+    });
+
+    return c.json({
+      diagnostic: "monitoring-heartbeat",
+      configured: false,
+      authorized: true,
+      dryRun: false,
+      heartbeatConfigured: Boolean(process.env.BETTER_STACK_HEARTBEAT_URL),
+      heartbeatSent: false,
+      semantic: payload,
+      logConfigured: logDelivery.configured || noopLog.configured,
+      logSent: logDelivery.sent || noopLog.sent,
+      logError: logDelivery.error ?? noopLog.error,
+      message: "monitoring trigger secret is not configured; heartbeat ping skipped"
+    });
+  }
+
+  const heartbeat = await sendMonitoringHeartbeat(payload);
+  const event = heartbeat.sent ? "monitoring_heartbeat_success" : "monitoring_heartbeat_failed";
+  const severity = heartbeat.sent || !heartbeat.configured ? "info" : "error";
+  const heartbeatLog = await recordStructuredLog({
+    timestamp: new Date().toISOString(),
+    service: "postal-flow-canary-api",
+    event,
+    severity,
+    correlationId: payload.correlationId,
+    durationMs: payload.durationMs,
+    demoFailure: !heartbeat.sent && heartbeat.configured,
+    message: heartbeat.sent
+      ? "monitoring heartbeat sent"
+      : "monitoring heartbeat did not send",
+    fields: {
+      apiStatus: payload.apiStatus,
+      heartbeatConfigured: heartbeat.configured,
+      heartbeatTarget: heartbeat.target,
+      heartbeatStatus: heartbeat.status,
+      heartbeatError: heartbeat.error
+    }
+  });
+
+  return c.json({
+    diagnostic: "monitoring-heartbeat",
+    configured: true,
+    authorized: true,
+    dryRun: false,
+    heartbeatConfigured: heartbeat.configured,
+    heartbeatSent: heartbeat.sent,
+    heartbeatTarget: heartbeat.target,
+    heartbeatStatus: heartbeat.status,
+    heartbeatError: heartbeat.error,
+    semantic: payload,
+    logConfigured: logDelivery.configured || heartbeatLog.configured,
+    logSent: logDelivery.sent || heartbeatLog.sent,
+    logError: logDelivery.error ?? heartbeatLog.error,
+    message: heartbeat.sent ? "monitoring heartbeat sent" : "monitoring heartbeat did not send"
+  });
+});
+
+app.post("/api/monitoring/heartbeat/dry-run", async (c) => {
+  const { payload, logDelivery } = await runSemanticHealthCheck("monitoring_heartbeat_dry_run");
+
+  const dryRunLog = await recordStructuredLog({
+    timestamp: new Date().toISOString(),
+    service: "postal-flow-canary-api",
+    event: "monitoring_heartbeat_dry_run",
+    severity: "info",
+    correlationId: payload.correlationId,
+    durationMs: payload.durationMs,
+    demoFailure: false,
+    message: "monitoring heartbeat dry run completed without sending heartbeat",
+    fields: {
+      apiStatus: payload.apiStatus,
+      heartbeatConfigured: Boolean(process.env.BETTER_STACK_HEARTBEAT_URL)
+    }
+  });
+
+  return c.json({
+    diagnostic: "monitoring-heartbeat-dry-run",
+    configured: Boolean(readMonitoringSecret()),
+    authorized: false,
+    dryRun: true,
+    heartbeatConfigured: Boolean(process.env.BETTER_STACK_HEARTBEAT_URL),
+    heartbeatSent: false,
+    semantic: payload,
+    logConfigured: logDelivery.configured || dryRunLog.configured,
+    logSent: logDelivery.sent || dryRunLog.sent,
+    logError: logDelivery.error ?? dryRunLog.error,
+    message: "monitoring heartbeat dry run completed without sending heartbeat"
+  });
+});
+
+app.post("/api/monitoring/app-heartbeat", async (c) => {
+  const { payload, logDelivery } = await runSemanticHealthCheck("monitoring_app_heartbeat");
+  const heartbeat = await sendMonitoringHeartbeat(payload);
+  const heartbeatLog = await recordStructuredLog({
+    timestamp: new Date().toISOString(),
+    service: "postal-flow-canary-api",
+    event: heartbeat.sent ? "monitoring_app_heartbeat_sent" : "monitoring_app_heartbeat_failed",
+    severity: heartbeat.sent || !heartbeat.configured ? "info" : "error",
+    correlationId: payload.correlationId,
+    durationMs: payload.durationMs,
+    demoFailure: heartbeat.configured && !heartbeat.sent,
+    message: heartbeat.sent
+      ? "monitoring app heartbeat sent"
+      : "monitoring app heartbeat did not send",
+    fields: {
+      apiStatus: payload.apiStatus,
+      heartbeatConfigured: heartbeat.configured,
+      heartbeatTarget: heartbeat.target,
+      heartbeatStatus: heartbeat.status,
+      heartbeatError: heartbeat.error,
+      origin: c.req.header("origin"),
+      userAgent: c.req.header("user-agent")
+    }
+  });
+
+  return c.json(
+    {
+      diagnostic: "monitoring-app-heartbeat",
+      source: "web-dashboard",
+      intervalSeconds: 60,
+      heartbeatConfigured: heartbeat.configured,
+      heartbeatSent: heartbeat.sent,
+      heartbeatTarget: heartbeat.target,
+      heartbeatStatus: heartbeat.status,
+      heartbeatError: heartbeat.error,
+      semantic: payload,
+      logConfigured: logDelivery.configured || heartbeatLog.configured,
+      logSent: logDelivery.sent || heartbeatLog.sent,
+      logError: logDelivery.error ?? heartbeatLog.error,
+      message: heartbeat.sent
+        ? "monitoring app heartbeat sent"
+        : "monitoring app heartbeat did not send"
+    },
+    heartbeat.configured && !heartbeat.sent ? 502 : 200
+  );
+});
+
 app.post("/api/diagnostics/slow-response", async (c) => {
   const requestedMs = Number.parseInt(c.req.query("ms") ?? "1200", 10);
   const durationMs = clamp(Number.isFinite(requestedMs) ? requestedMs : 1200, 100, 2500);
@@ -160,7 +405,7 @@ app.post("/api/diagnostics/slow-response", async (c) => {
 
   await delay(durationMs);
 
-  emitStructuredLog({
+  await recordStructuredLog({
     timestamp,
     service: "postal-flow-canary-api",
     event: "slow_response_completed",
@@ -180,8 +425,8 @@ app.post("/api/diagnostics/slow-response", async (c) => {
   });
 });
 
-app.post("/api/diagnostics/bad-json", () => {
-  emitStructuredLog({
+app.post("/api/diagnostics/bad-json", async () => {
+  await recordStructuredLog({
     timestamp: new Date().toISOString(),
     service: "postal-flow-canary-api",
     event: "bad_json_response",
@@ -198,11 +443,11 @@ app.post("/api/diagnostics/bad-json", () => {
   });
 });
 
-app.post("/api/diagnostics/upstream-unavailable", (c) => {
+app.post("/api/diagnostics/upstream-unavailable", async (c) => {
   const timestamp = new Date().toISOString();
   const correlationId = makeCorrelationId("upstream-unavailable");
 
-  emitStructuredLog({
+  await recordStructuredLog({
     timestamp,
     service: "postal-flow-canary-api",
     event: "upstream_unavailable",
@@ -238,7 +483,7 @@ app.post("/api/diagnostics/upstream-timeout", async (c) => {
 
   await delay(durationMs);
 
-  emitStructuredLog({
+  await recordStructuredLog({
     timestamp,
     service: "postal-flow-canary-api",
     event: "upstream_timeout",
@@ -284,7 +529,7 @@ app.post("/api/diagnostics/heartbeat-ok", async (c) => {
     }
   }
 
-  emitStructuredLog({
+  await recordStructuredLog({
     timestamp: new Date().toISOString(),
     service: "postal-flow-canary-api",
     event: "heartbeat_ok",
@@ -311,29 +556,169 @@ app.post("/api/diagnostics/heartbeat-ok", async (c) => {
   });
 });
 
-app.post("/api/diagnostics/heartbeat-fail", (c) => {
+app.post("/api/diagnostics/heartbeat-fail", async (c) => {
+  const heartbeatUrl = process.env.BETTER_STACK_HEARTBEAT_URL;
   const correlationId = makeCorrelationId("heartbeat-fail");
+  let heartbeatSent = false;
+  let heartbeatStatus: number | undefined;
+  let heartbeatError: string | undefined;
 
-  emitStructuredLog({
+  if (heartbeatUrl) {
+    try {
+      const response = await fetch(toHeartbeatFailUrl(heartbeatUrl));
+      heartbeatSent = response.ok;
+      heartbeatStatus = response.status;
+      heartbeatError = response.ok ? undefined : `heartbeat returned ${response.status}`;
+    } catch (error) {
+      heartbeatError = error instanceof Error ? error.message : "unknown heartbeat error";
+    }
+  }
+
+  await recordStructuredLog({
     timestamp: new Date().toISOString(),
     service: "postal-flow-canary-api",
     event: "heartbeat_failed",
     severity: "error",
     correlationId,
     demoFailure: true,
-    message: "[demo failure] manifest-import heartbeat failure path"
+    message: "[demo failure] manifest-import heartbeat failure path",
+    fields: {
+      configured: Boolean(heartbeatUrl),
+      heartbeatSent,
+      heartbeatTarget: "fail",
+      heartbeatStatus,
+      heartbeatError
+    }
   });
 
   return c.json(
     {
       diagnostic: "heartbeat-fail",
       correlationId,
+      configured: Boolean(heartbeatUrl),
+      heartbeatSent,
+      heartbeatTarget: "fail",
+      heartbeatStatus,
+      heartbeatError,
       demoFailure: true,
       message: "[demo failure] manifest-import heartbeat failure path"
     },
     500
   );
 });
+
+async function runSemanticHealthCheck(event: string): Promise<{
+  payload: SemanticHealthResult;
+  logDelivery: LogDelivery;
+}> {
+  const run = createPostalRun("happy-path");
+  const payload: SemanticHealthResult = {
+    service: "postal-flow-canary-api",
+    status: run.apiStatus === 200 ? "ok" : "down",
+    timestamp: run.generatedAt,
+    correlationId: run.correlationId,
+    manifestId: run.manifest.manifestId,
+    apiStatus: run.apiStatus,
+    parcelCount: run.parcels.length,
+    eventCount: run.events.length,
+    durationMs: run.metrics.durationMs,
+    demoFailure: run.demoFailure,
+    message:
+      run.apiStatus === 200
+        ? "semantic happy-path flow completed"
+        : "[demo failure] semantic happy-path flow failed"
+  };
+
+  const logDelivery = await recordStructuredLog({
+    timestamp: payload.timestamp,
+    service: "postal-flow-canary-api",
+    event,
+    severity: payload.status === "ok" ? "info" : "error",
+    correlationId: payload.correlationId,
+    manifestId: payload.manifestId,
+    durationMs: payload.durationMs,
+    demoFailure: payload.demoFailure,
+    message: payload.message,
+    fields: {
+      apiStatus: payload.apiStatus,
+      parcelCount: payload.parcelCount,
+      eventCount: payload.eventCount
+    }
+  });
+
+  return { payload, logDelivery };
+}
+
+async function sendMonitoringHeartbeat(payload: SemanticHealthResult): Promise<HeartbeatPingResult> {
+  const successUrl = process.env.BETTER_STACK_HEARTBEAT_URL;
+  const target = payload.status === "ok" ? "ok" : "fail";
+
+  if (!successUrl) {
+    return { configured: false, sent: false, target };
+  }
+
+  const targetUrl = target === "ok" ? successUrl : toHeartbeatFailUrl(successUrl);
+
+  try {
+    const response = await fetch(targetUrl);
+    return {
+      configured: true,
+      sent: response.ok,
+      target,
+      status: response.status,
+      error: response.ok ? undefined : `heartbeat returned ${response.status}`
+    };
+  } catch (error) {
+    return {
+      configured: true,
+      sent: false,
+      target,
+      error: error instanceof Error ? error.message : "unknown heartbeat error"
+    };
+  }
+}
+
+function toHeartbeatFailUrl(heartbeatUrl: string): string {
+  return `${heartbeatUrl.replace(/\/+$/, "")}/fail`;
+}
+
+function authorizeMonitoringTrigger(
+  authorization: string | undefined,
+  headerSecret: string | undefined,
+  querySecret: string | undefined
+): MonitoringAuthResult {
+  const expected = readMonitoringSecret();
+
+  if (!expected) {
+    return { configured: false, authorized: true };
+  }
+
+  const provided = extractBearerToken(authorization) ?? headerSecret ?? querySecret;
+  return {
+    configured: true,
+    authorized: provided?.trim() === expected
+  };
+}
+
+function readMonitoringSecret(): string | undefined {
+  const secret = process.env.MONITORING_TRIGGER_SECRET ?? process.env.CRON_SECRET;
+  const trimmed = secret?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function extractBearerToken(authorization: string | undefined): string | undefined {
+  if (!authorization) {
+    return undefined;
+  }
+
+  const match = authorization.match(/^Bearer\s+(.+)$/i);
+  return match?.[1]?.trim();
+}
+
+async function recordStructuredLog(log: StructuredLog): Promise<LogDelivery> {
+  emitStructuredLog(log);
+  return sendBetterStackLog(log);
+}
 
 function health(status: HealthResponse["status"], demoFailure: boolean): HealthResponse {
   return {

@@ -24,6 +24,8 @@ npm run build
 Health:
 
 - `GET /health`
+- `GET /health/ready`
+- `GET /health/semantic`
 - `GET /health/degraded`
 - `GET /health/flaky`
 - `GET /health/down`
@@ -36,6 +38,12 @@ Simulation:
 - `POST /api/runs?scenario=modbus-diverter-failure`
 - `POST /api/runs?scenario=security-transfer-timeout`
 - `POST /api/runs?scenario=lane-b-degraded`
+
+Monitoring:
+
+- `POST /api/monitoring/app-heartbeat`
+- `POST /api/monitoring/heartbeat`
+- `POST /api/monitoring/heartbeat/dry-run`
 
 Diagnostics:
 
@@ -55,4 +63,15 @@ heartbeat paths:
 - `BETTER_STACK_SOURCE_TOKEN`
 - `BETTER_STACK_INGESTING_HOST`
 - `BETTER_STACK_HEARTBEAT_URL`
+- `MONITORING_TRIGGER_SECRET`
 - `ALLOWED_WEB_ORIGIN`
+
+`POST /api/monitoring/heartbeat` accepts `Authorization: Bearer <secret>`,
+`x-monitoring-secret`, or `?secret=` when `MONITORING_TRIGGER_SECRET` is set.
+The dry-run endpoint never sends the external heartbeat.
+
+`POST /api/monitoring/app-heartbeat` is intended for the frontend dashboard's
+60 second app-owned pulse. The Better Stack heartbeat URL stays in
+`BETTER_STACK_HEARTBEAT_URL` on the API deployment and is never exposed to the
+browser. Explicit failure reporting uses the Better Stack `/fail` suffix on
+that heartbeat URL.
