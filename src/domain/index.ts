@@ -1,1 +1,1 @@
-export * from "./scenarios";
+export * from "./scenarios.js";

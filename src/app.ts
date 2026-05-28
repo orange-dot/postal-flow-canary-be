@@ -5,8 +5,8 @@ import {
   createPostalRun,
   type HealthResponse,
   normalizeScenario
-} from "./domain";
-import { emitRunLogs, emitStructuredLog, sendBetterStackLog } from "./observability";
+} from "./domain/index.js";
+import { emitRunLogs, emitStructuredLog, sendBetterStackLog } from "./observability.js";
 
 const app = new Hono();
 

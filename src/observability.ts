@@ -1,4 +1,4 @@
-import type { FlowEvent, RunResponse, Severity } from "./domain";
+import type { FlowEvent, RunResponse, Severity } from "./domain/index.js";
 
 export interface StructuredLog {
   timestamp: string;
